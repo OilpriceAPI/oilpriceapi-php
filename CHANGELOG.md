@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.1.0 - 2026-12-24
+
+### Added
+
+- Offline Ed25519 signature verification against `/.well-known/jwks.json` and online receipt verification (#35).
+- Freight and maritime fuel surcharge (FSC) calculator (#35).
+- Self-serve HTTP 402 recovery URLs and proactive billing warning support (#35).
+- Bounded `ETag` / `If-None-Match` (`304 Not Modified`) GET response caching (#35).
+- Expanded endpoint parity across diesel, bunker, spreads, and batch prices (#35).
+
 ## 3.0.1 - 2026-09-13
 
 ### Fixed
