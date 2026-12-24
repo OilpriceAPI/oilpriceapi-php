@@ -19,10 +19,20 @@ use OilPriceAPI\Exception\TransportException;
  * older than 7.58.0 carried `Authorization: Token <key>` along with it. The
  * production API does not redirect, so nothing legitimate is lost.
  */
-final class CurlTransport implements HttpTransport
+final class CurlTransport implements BodyCapableHttpTransport
 {
     public function request(string $method, string $url, array $headers, float $timeout): HttpResponse
     {
+        return $this->requestWithBody($method, $url, $headers, null, $timeout);
+    }
+
+    public function requestWithBody(
+        string $method,
+        string $url,
+        array $headers,
+        ?string $body,
+        float $timeout,
+    ): HttpResponse {
         if ($url === '' || $method === '') {
             throw new TransportException(
                 'A transport request needs a non-empty HTTP method and URL; '
@@ -38,7 +48,7 @@ final class CurlTransport implements HttpTransport
         $responseHeaders = [];
 
         $ch = curl_init();
-        curl_setopt_array($ch, [
+        $options = [
             CURLOPT_URL => $url,
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_HTTPHEADER => $headerLines,
@@ -57,11 +67,17 @@ final class CurlTransport implements HttpTransport
 
                 return strlen($line);
             },
-        ]);
+        ];
 
-        $body = curl_exec($ch);
+        if ($body !== null) {
+            $options[CURLOPT_POSTFIELDS] = $body;
+        }
 
-        if ($body === false) {
+        curl_setopt_array($ch, $options);
+
+        $responseBody = curl_exec($ch);
+
+        if ($responseBody === false) {
             $error = curl_error($ch);
             $errno = curl_errno($ch);
 
@@ -85,7 +101,8 @@ final class CurlTransport implements HttpTransport
             ));
         }
 
-        if ($statusCode >= 300 && $statusCode < 400) {
+        // 304 Not Modified is a conditional cache hit, not a redirect.
+        if ($statusCode >= 300 && $statusCode < 400 && $statusCode !== 304) {
             throw new TransportException(sprintf(
                 'HTTP request to %s was answered with a %d redirect to %s. This SDK does not '
                 . 'follow redirects, because a redirect moves the request - and the API key - '
@@ -99,7 +116,7 @@ final class CurlTransport implements HttpTransport
 
         // Note: no curl_close() - it has been a no-op since PHP 8.0 and is
         // deprecated as of PHP 8.5; the handle is freed when it goes out of scope.
-        return new HttpResponse($statusCode, $responseHeaders, (string) $body);
+        return new HttpResponse($statusCode, $responseHeaders, (string) $responseBody);
     }
 
     /**
