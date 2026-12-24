@@ -22,7 +22,7 @@ composer require oilpriceapi/oilpriceapi
 ## Requirements
 
 - PHP 8.1 or newer
-- `ext-curl` and `ext-json`
+- `ext-curl` and `ext-json` (plus optional core `ext-sodium` for offline Ed25519 response verification)
 - API base URL: `https://api.oilpriceapi.com`
 - Auth header: `Authorization: Token YOUR_API_KEY`
 - Environment variable used by the executable example: `OILPRICEAPI_KEY`
@@ -94,28 +94,120 @@ arriving as a mislabelled quantity.
 
 ## Several Prices In One Request
 
-`by_code` accepts up to **20 comma-separated commodity codes**, and the whole call
-counts as **one request** — not one per code. Batching is the cheapest way to make
-an allowance go further: twenty codes in one call stretches it twenty times.
+`by_code` accepts up to **20 comma-separated commodity codes** on `/v1/prices/latest`,
+and `getBatchPrices()` calls `POST /v1/prices/batch` for up to **50 codes** in a
+single request:
 
 ```php
-$prices = $client->latest('BRENT_CRUDE_USD,WTI_USD,NATURAL_GAS_USD');
+$prices = $client->getBatchPrices([
+    'BRENT_CRUDE_USD',
+    'WTI_USD',
+    'DIESEL_RETAIL_USD',
+    'NATURAL_GAS_USD',
+]);
 
 foreach ($prices as $price) {
     printf("%s %.2f %s\n", $price->code, $price->price, $price->currency);
 }
 ```
 
-One code returns a single `Price`; two or more return a `list<Price>` — the
-return type is `Price|array`, so use `is_array()` if the count is dynamic.
+Comma-separated `latest()` remains supported for backward compatibility (one code
+returns a single `Price`; two or more return a `list<Price>`):
 
-Asking for more than 20 codes returns `400 Too many commodity codes requested
-(max: 20, requested: N)`. An unrecognised code also returns `400`, with a "did you
-mean" suggestion — so validate your code list once rather than on every poll.
+```php
+$prices = $client->latest('BRENT_CRUDE_USD,WTI_USD,NATURAL_GAS_USD');
+```
+
+An unrecognised code returns `400`, with a "did you mean" suggestion — validate
+your code list once rather than on every poll.
 
 For current plan allowances and the polling interval that fits them, see
 [Rate Limiting](https://docs.oilpriceapi.com/guides/rate-limiting#how-often-to-poll).
 
+## Offline Ed25519 Cryptographic Response Verification
+
+Signed responses from OilPriceAPI include Ed25519 attestation headers
+(`X-OilPriceAPI-Key-Id`, `X-OilPriceAPI-Signature-Algorithm`,
+`X-OilPriceAPI-Signature-Timestamp`, `X-OilPriceAPI-Content-SHA256`,
+`X-OilPriceAPI-Signature`, and `X-OilPriceAPI-Verify-URL`).
+
+The SDK verifies signatures **offline with zero third-party dependencies** using
+PHP's core `ext-sodium`, fetching and caching public keys from
+`https://api.oilpriceapi.com/.well-known/jwks.json` with automatic refresh on
+key rotation (`kid` miss). When a host lacks `ext-sodium`, `verifyReceipt()`
+falls back automatically to `POST /v1/verify`.
+
+```php
+use OilPriceAPI\Client;
+
+$client = new Client();
+$diesel = $client->getUsDieselPrice('PADD3');
+
+$receipt = $client->getLastSignatureReceipt();
+if ($receipt !== null) {
+    $verified = $client->verifyReceipt($receipt);
+    // $verified->verified === true
+    // $verified->verificationMethod === 'offline_ed25519' (or 'online_api')
+    // Attach $verified->toArray() to invoice/audit records.
+}
+```
+
+To enforce offline verification automatically on every signed 2xx response, pass
+`verifySignatures: true` to the `Client` constructor. See
+[`examples/ed25519_and_402_recovery.php`](examples/ed25519_and_402_recovery.php).
+
+## Freight Fuel Surcharge Calculator & US Diesel
+
+Fetch national, PADD district, or state/ZIP DOE/EIA diesel prices and compute
+audit-ready Truckload (per-mile MPG) or LTL (step-table / bracket) fuel
+surcharges with attached Ed25519 receipts for shipper invoice verification:
+
+```php
+// Live DOE/EIA US retail diesel by PADD region (national, PADD1..PADD5, CA)
+$gulfDiesel = $client->getUsDieselPrice('PADD3');
+$texasDiesel = $client->getDieselPriceByState('TX');
+$zipDiesel = $client->getDieselPriceByZip('94102');
+$monthlyAvg = $client->getDieselMonthlyAverage('2026-08');
+
+// Truckload per-mile MPG surcharge + audit receipt (with Ed25519 proof attached)
+$tlReceipt = $client->calculateFuelSurchargePerMile(
+    basePeg: 1.25,
+    mpg: 6.0,
+    padd: 'national',
+    miles: 850.0,
+    linehaulAmount: 2400.00,
+);
+// $tlReceipt->surchargePerMile, $tlReceipt->totalSurcharge, $tlReceipt->toJson()
+
+// LTL step-table surcharge (+0.5% per $0.05 increment above $1.25 base peg)
+$ltlReceipt = $client->calculateFuelSurchargeFromStepTable(
+    basePeg: 1.25,
+    stepIncrement: 0.05,
+    percentPerStep: 0.5,
+    padd: 'PADD2',
+    linehaulAmount: 1200.00,
+);
+```
+
+You can also call `FuelSurchargeCalculator::perMile()`,
+`FuelSurchargeCalculator::fromStepTable()`, and
+`FuelSurchargeCalculator::fromBrackets()` directly on any `Price` DTO without
+making an HTTP call.
+
+## Marine / Bunker Fuels, Rig Counts, Drilling & Well Production
+
+```php
+// Port-specific marine bunker fuels (VLSFO, MGO, IFO380)
+$singapore = $client->getBunkerFuelByPort('SGSIN', grade: 'VLSFO');
+$ports = $client->getBunkerFuels(ports: ['SGSIN', 'NLRTM', 'USHOU'], grade: 'MGO');
+$spread = $client->getBunkerPortSpreads('SGSIN', 'NLRTM', grade: 'VLSFO');
+
+// Rig counts, drilling intelligence & well production
+$rigs = $client->getLatestRigCounts();
+$fracSpreads = $client->getDrillingIntelligence('frac-spreads');
+$txProduction = $client->getWellProductionByState('TX');
+$well = $client->getWellProductionByApiNumber('42-123-45678');
+```
 
 ## Demo Request
 
@@ -136,41 +228,82 @@ foreach ($client->demoPrices() as $price) {
 Demo availability and limits are returned by the endpoint. Authenticated
 dataset access and limits vary by plan, source, and account entitlement.
 
-## Historical Prices
+## Historical Prices & Point-in-Time `as_of`
 
 ```php
 $day = $client->pastDay('BRENT_CRUDE_USD');
 $week = $client->pastWeek('BRENT_CRUDE_USD');
 $month = $client->pastMonth('BRENT_CRUDE_USD');
 $year = $client->pastYear('BRENT_CRUDE_USD');
+
+// Point-in-time query for invoice dispute audits and backtesting
+$auditPrices = $client->pastWeek(
+    'DIESEL_RETAIL_USD',
+    asOf: new DateTimeImmutable('2026-06-15T12:00:00Z'),
+);
 ```
 
 Each method returns a list of immutable `Price` objects.
 
-## Typed Errors
+## Automatic ETag / `304 Not Modified` Conditional Caching
+
+GET requests automatically store server `ETag` validators in a bounded in-memory
+LRU cache (`InMemoryEtagCache`, 256 entries by default) and send `If-None-Match`
+on subsequent polls. On `304 Not Modified`, the cached JSON payload and its
+Ed25519 `SignatureReceipt` are returned transparently and
+`$client->wasLastResponseFromCache()` returns `true`.
+
+To share ETag validators across web workers in Laravel (Redis/Memcached),
+Symfony, or WordPress (transients), implement `OilPriceAPI\Cache\EtagCacheInterface`
+and pass it to `new Client(etagCache: $adapter)`.
+
+- Laravel ServiceProvider, Redis ETag adapter & FSC invoice audit receipt:
+  [`examples/laravel_fuel_surcharge_invoice.php`](examples/laravel_fuel_surcharge_invoice.php)
+- WordPress / WooCommerce transient ETag adapter & checkout diesel surcharge:
+  [`examples/wordpress_woocommerce_diesel_surcharge.php`](examples/wordpress_woocommerce_diesel_surcharge.php)
+
+## Typed Errors, Self-Serve 402 Recovery & Billing Warnings
 
 ```php
+use OilPriceAPI\BillingWarning;
+use OilPriceAPI\Client;
 use OilPriceAPI\Exception\ApiException;
 use OilPriceAPI\Exception\AuthenticationException;
+use OilPriceAPI\Exception\PaymentRequiredException;
 use OilPriceAPI\Exception\RateLimitException;
+
+$client = new Client(
+    onBillingWarning: static function (BillingWarning $warning): void {
+        // Triggered on 2xx responses carrying X-OilPriceAPI-Billing-Status
+        error_log(sprintf('Billing warning (%s): %s', $warning->status, $warning->actionUrl ?? ''));
+    },
+);
 
 try {
     $brent = $client->latest('BRENT_CRUDE_USD');
 } catch (AuthenticationException $error) {
     error_log('Replace OILPRICEAPI_KEY with an active key.');
+} catch (PaymentRequiredException $error) {
+    // Extends ApiException (statusCode === 402) with self-serve recovery URLs
+    error_log(sprintf(
+        'Checkout: %s | Credits: %s | Portal: %s',
+        $error->getCheckoutUrl() ?? 'n/a',
+        $error->getCreditPackCheckoutUrl() ?? 'n/a',
+        $error->getPortalUrl() ?? 'n/a',
+    ));
 } catch (RateLimitException $error) {
     error_log(sprintf('Retry after %d seconds.', $error->retryAfter ?? 0));
 } catch (ApiException $error) {
-    if (in_array($error->statusCode, [402, 403], true)) {
-        error_log('Review dataset access at https://www.oilpriceapi.com/pricing');
-    } else {
-        error_log(sprintf('Request failed with HTTP %d.', $error->statusCode));
-    }
+    error_log(sprintf('Request failed with HTTP %d.', $error->statusCode));
 }
 ```
 
-All SDK exceptions extend `ApiException`. `RateLimitException` exposes
-`retryAfter` and the server-reported `limit` when present.
+All SDK exceptions extend `ApiException`. `PaymentRequiredException` exposes
+`getCheckoutUrl()`, `getCreditPackCheckoutUrl()`, `getUpgradeUrl()`, and
+`getPortalUrl()` parsed from 402 responses and includes clickable recovery URLs
+in its exception message. `RateLimitException` exposes `retryAfter` and the
+server-reported `limit` when present. Proactive `X-OilPriceAPI-Billing-Status`
+headers are also inspectable via `$client->getLastBillingWarning()`.
 
 ## Retries and Timeouts
 

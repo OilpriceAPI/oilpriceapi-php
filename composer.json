@@ -8,11 +8,19 @@
     "oil-price",
     "brent",
     "wti",
+    "diesel",
+    "fuel-surcharge",
+    "bunker-fuel",
+    "freight",
     "commodities",
     "natural-gas",
     "lng",
     "carbon",
     "energy",
+    "ed25519",
+    "laravel",
+    "wordpress",
+    "woocommerce",
     "api",
     "sdk",
     "prices"
@@ -49,6 +57,9 @@
     "ext-curl": "*",
     "ext-json": "*",
     "lib-curl": ">=7.58.0"
+  },
+  "suggest": {
+    "ext-sodium": "Enables zero-dependency offline Ed25519 response signature verification (falls back to POST /v1/verify when unavailable)."
   },
   "require-dev": {
     "phpstan/phpstan": "^2.1",
